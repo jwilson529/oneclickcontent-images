@@ -172,14 +172,14 @@ OpenAI and Gemini.
 
 ## Release Highlights
 
-- Current release: 2.0.5
+- Current release: 2.0.6
 - Unified, searchable Image Library with inline editing, Preview, Generate, and suggestion review
 - Safe fill-missing behavior with opt-in, confirmed overwrite controls
 - Preflight estimates and remembered batch-planner choices
 - Resumable background processing with pause, resume, cancel, and retry
 - Immutable field history and conflict-aware restoration
 - CSV reports, custom capabilities, environment-managed API keys, and WP-CLI support
-- Tested with WordPress 7.0
+- Tested with WordPress 7.2
 
 ## Development and Testing
 
@@ -206,6 +206,13 @@ Build an installable ZIP:
 ```bash
 npm run dist
 ```
+
+## Release 2.0.6
+
+- Reduced dashboard queries from twelve to three and improved counts for images with duplicate metadata.
+- Cached dashboard, filter, batch, suggestion, and history results. Edits, approvals, and batch updates refresh the affected results.
+- Improved SQL parameter handling and added tests for successful and rolled-back batch writes.
+- Verified compatibility with WordPress 7.2.
 
 ## Release 2.0.5
 

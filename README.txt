@@ -4,7 +4,7 @@ Tags: images, seo, alt-text, openai, gemini
 Requires at least: 5.0
 Tested up to: 7.2
 Requires PHP: 7.2
-Stable tag: 2.0.5
+Stable tag: 2.0.6
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -198,6 +198,9 @@ The plugin supports the language options currently provided in the admin setting
 
 == Upgrade Notice ==
 
+= 2.0.6 =
+Improves Media Library queries and keeps dashboard counts current after edits and batch updates. No settings changes are required.
+
 = 2.0.5 =
 Maintenance release updating the development security checks.
 
@@ -206,6 +209,12 @@ Maintenance release updating the development security checks.
 Major workflow upgrade with safe previews, selected-image background batches, review, history, rollback, and reliable processing on hosts with WP-Cron spawning disabled. Existing metadata is preserved by default; test a small preview before the first production batch.
 
 == Changelog ==
+
+= 2.0.6 =
+* Reduced dashboard queries from twelve to three and improved counts for images with duplicate metadata.
+* Cached dashboard, filter, batch, suggestion, and history results. Edits, approvals, and batch updates refresh the affected results.
+* Improved SQL parameter handling and added tests for successful and rolled-back batch writes.
+* Verified compatibility with WordPress 7.2.
 
 = 2.0.5 =
 * Updated tested WordPress compatibility to 7.1 after successful activation on the current release.

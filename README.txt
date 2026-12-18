@@ -2,7 +2,7 @@
 Contributors: jwilson529
 Tags: images, seo, alt-text, openai, gemini
 Requires at least: 5.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.2
 Stable tag: 2.0.5
 License: GPLv2 or later

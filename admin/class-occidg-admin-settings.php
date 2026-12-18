@@ -26,6 +26,12 @@ defined( 'ABSPATH' ) || exit;
  */
 class Occidg_Admin_Settings {
 
+	/** Model discovery and image requests use the administrator's OpenAI credentials. */
+	private const OPENAI_API = 'https://api.openai.com/v1/'; // phpcs:ignore PluginCheck.CodeAnalysis.AIProvider.DirectIntegration -- Supports per-plugin API keys and WordPress 5.0+.
+
+	/** Gemini model listing and generation share the same provider and API version. */
+	private const GEMINI_MODELS = 'https://generativelanguage.googleapis.com/v1beta/models'; // phpcs:ignore PluginCheck.CodeAnalysis.AIProvider.DirectIntegration -- Supports per-plugin API keys and WordPress 5.0+.
+
 	/**
 	 * Display admin notices for settings errors or updates.
 	 *
@@ -1020,7 +1026,7 @@ class Occidg_Admin_Settings {
 	 */
 	private function fetch_openai_model_choices( $api_key ) {
 		$response = wp_remote_get(
-			'https://api.openai.com/v1/models',
+			self::OPENAI_API . 'models',
 			array(
 				'headers' => array(
 					'Authorization' => 'Bearer ' . $api_key,
@@ -1042,7 +1048,7 @@ class Occidg_Admin_Settings {
 	private function fetch_gemini_model_choices( $api_key ) {
 		$response = wp_remote_get(
 			sprintf(
-				'https://generativelanguage.googleapis.com/v1beta/models?key=%s',
+				self::GEMINI_MODELS . '?key=%s',
 				rawurlencode( $api_key )
 			),
 			array(
@@ -1548,7 +1554,7 @@ class Occidg_Admin_Settings {
 		);
 
 		$response = wp_remote_post(
-			'https://api.openai.com/v1/chat/completions',
+			self::OPENAI_API . 'chat/completions',
 			array(
 				'headers' => array(
 					'Content-Type'  => 'application/json',
@@ -1627,7 +1633,7 @@ class Occidg_Admin_Settings {
 
 		$response = wp_remote_post(
 			sprintf(
-				'https://generativelanguage.googleapis.com/v1beta/models/%1$s:generateContent?key=%2$s',
+				self::GEMINI_MODELS . '/%1$s:generateContent?key=%2$s',
 				rawurlencode( $model ),
 				rawurlencode( $api_key )
 			),

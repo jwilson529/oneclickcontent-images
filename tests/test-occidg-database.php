@@ -63,6 +63,31 @@ final class Test_Occidg_Database extends TestCase {
 		$this->assertNotSame( $GLOBALS['wpdb']->batches[1]['job_key'], $GLOBALS['wpdb']->batches[2]['job_key'] );
 	}
 
+	/** A successful commit must also expire previous dashboard and batch results. */
+	public function test_committed_batch_invalidates_cached_results() {
+		$database = new Occidg_Database();
+		$before   = Occidg_Database::cache_key( 'get_batches', array( 100 ) );
+
+		$this->assertSame( $before, Occidg_Database::cache_key( 'get_batches', array( 100 ) ) );
+		$this->assertSame( 1, $database->create_batch( array( 'requested_fields' => array( 'title' ) ), array( 1 ) ) );
+		$this->assertNotSame( $before, Occidg_Database::cache_key( 'get_batches', array( 100 ) ) );
+	}
+
+	/** A duplicate job key rolls back the insert and leaves cached results valid. */
+	public function test_rolled_back_batch_preserves_cached_results() {
+		$database = new Occidg_Database();
+		$args     = array(
+			'job_key'          => 'duplicate-job',
+			'requested_fields' => array( 'title' ),
+		);
+		$this->assertSame( 1, $database->create_batch( $args, array( 1 ) ) );
+		$before = Occidg_Database::cache_key( 'get_batches', array( 100 ) );
+
+		$this->assertFalse( $database->create_batch( $args, array( 2 ) ) );
+		$this->assertSame( 'ROLLBACK', end( $GLOBALS['wpdb']->queries ) );
+		$this->assertSame( $before, Occidg_Database::cache_key( 'get_batches', array( 100 ) ) );
+	}
+
 	/** Empty image or field scopes should not create unusable batches. */
 	public function test_create_batch_rejects_empty_work() {
 		$database = new Occidg_Database();

@@ -18,6 +18,24 @@ class Occidg_Database {
 	/** Schema option name. */
 	const SCHEMA_OPTION = 'occidg_schema_version';
 
+	/** Object cache group for the plugin's custom tables. */
+	const CACHE_GROUP = 'occidg';
+
+	/** Bound the lifetime of obsolete cache entries after a write. */
+	const CACHE_TTL = 60;
+
+	/**
+	 * Version reads so a concurrent write invalidates even an in-flight query.
+	 *
+	 * @param string $query  Query name.
+	 * @param array  $params Normalized query arguments.
+	 * @return string
+	 */
+	public static function cache_key( $query, $params ) {
+		// Hash the timestamp too, as microtime() includes a space that some cache backends reject.
+		return $query . ':' . md5( wp_cache_get_last_changed( self::CACHE_GROUP ) . ':' . wp_json_encode( $params ) );
+	}
+
 	/**
 	 * Return a prefixed table name.
 	 *
@@ -151,6 +169,7 @@ class Occidg_Database {
 			dbDelta( $statement );
 		}
 
+		wp_cache_delete( 'last_changed', self::CACHE_GROUP );
 		update_option( self::SCHEMA_OPTION, self::SCHEMA_VERSION, false );
 
 		return true;
@@ -193,9 +212,14 @@ class Occidg_Database {
 			'generated_at'      => current_time( 'mysql', true ),
 		);
 		$row      = wp_parse_args( $data, $defaults );
-		$result   = $wpdb->insert( self::table( 'suggestions' ), $row );
+		$result   = $wpdb->insert( self::table( 'suggestions' ), $row ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom suggestion table.
 
-		return false === $result ? false : (int) $wpdb->insert_id;
+		if ( false === $result ) {
+			return false;
+		}
+		$id = (int) $wpdb->insert_id;
+		wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		return $id;
 	}
 
 	/**
@@ -207,8 +231,18 @@ class Occidg_Database {
 	public function get_suggestion( $suggestion_id ) {
 		global $wpdb;
 
-		$sql = $wpdb->prepare( 'SELECT * FROM ' . self::table( 'suggestions' ) . ' WHERE id = %d', absint( $suggestion_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		$row = $wpdb->get_row( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$id  = absint( $suggestion_id );
+		$key = self::cache_key( __FUNCTION__, array( $id ) );
+		$row = wp_cache_get( $key, self::CACHE_GROUP );
+		if ( false === $row ) {
+			$row = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom suggestion table.
+				$wpdb->prepare( "SELECT * FROM {$wpdb->prefix}occ_idg_suggestions WHERE id = %d", $id ),
+				ARRAY_A
+			);
+			if ( is_array( $row ) ) {
+				wp_cache_set( $key, $row, self::CACHE_GROUP, self::CACHE_TTL );
+			}
+		}
 
 		return is_array( $row ) ? $row : false;
 	}
@@ -222,7 +256,7 @@ class Occidg_Database {
 	public function get_suggestions( $args = array() ) {
 		global $wpdb;
 
-		$args   = wp_parse_args(
+		$args = wp_parse_args(
 			$args,
 			array(
 				'status'        => 'pending',
@@ -231,25 +265,32 @@ class Occidg_Database {
 				'limit'         => 100,
 			)
 		);
-		$where  = array( '1=1' );
-		$params = array();
-		if ( '' !== $args['status'] ) {
-			$where[]  = 'status = %s';
-			$params[] = sanitize_key( $args['status'] );
+		$key  = self::cache_key( __FUNCTION__, $args );
+		$rows = wp_cache_get( $key, self::CACHE_GROUP );
+		if ( false === $rows ) {
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom suggestion table.
+				$wpdb->prepare(
+					"SELECT * FROM {$wpdb->prefix}occ_idg_suggestions
+					WHERE (%d = 0 OR status = %s)
+					AND (%d = 0 OR attachment_id = %d)
+					AND (%d = 0 OR batch_id = %d)
+					ORDER BY generated_at ASC, id ASC LIMIT %d",
+					(int) ( '' !== $args['status'] ),
+					sanitize_key( $args['status'] ),
+					(int) ! empty( $args['attachment_id'] ),
+					absint( $args['attachment_id'] ),
+					(int) ! empty( $args['batch_id'] ),
+					absint( $args['batch_id'] ),
+					min( 500, max( 1, absint( $args['limit'] ) ) )
+				),
+				ARRAY_A
+			);
+			if ( ! $wpdb->last_error ) {
+				wp_cache_set( $key, $rows, self::CACHE_GROUP, self::CACHE_TTL );
+			}
 		}
-		if ( ! empty( $args['attachment_id'] ) ) {
-			$where[]  = 'attachment_id = %d';
-			$params[] = absint( $args['attachment_id'] );
-		}
-		if ( ! empty( $args['batch_id'] ) ) {
-			$where[]  = 'batch_id = %d';
-			$params[] = absint( $args['batch_id'] );
-		}
-		$params[] = min( 500, max( 1, absint( $args['limit'] ) ) );
-		$query    = 'SELECT * FROM ' . self::table( 'suggestions' ) . ' WHERE ' . implode( ' AND ', $where ) . ' ORDER BY generated_at ASC, id ASC LIMIT %d';
-		$sql      = $wpdb->prepare( $query, ...$params ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 
-		return (array) $wpdb->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		return (array) $rows;
 	}
 
 	/**
@@ -265,7 +306,15 @@ class Occidg_Database {
 		$allowed = array( 'approved_value', 'status', 'reviewed_at', 'reviewed_by', 'confidence', 'confidence_reason' );
 		$row     = array_intersect_key( (array) $updates, array_flip( $allowed ) );
 
-		return ! empty( $row ) && false !== $wpdb->update( self::table( 'suggestions' ), $row, array( 'id' => absint( $suggestion_id ) ) );
+		if ( empty( $row ) ) {
+			return false;
+		}
+
+		$result = $wpdb->update( self::table( 'suggestions' ), $row, array( 'id' => absint( $suggestion_id ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom suggestions table.
+		if ( $result ) {
+			wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		}
+		return false !== $result;
 	}
 
 	/**
@@ -297,9 +346,14 @@ class Occidg_Database {
 			'restored_from_id'     => null,
 			'created_at'           => current_time( 'mysql', true ),
 		);
-		$result   = $wpdb->insert( self::table( 'history' ), wp_parse_args( $data, $defaults ) );
+		$result   = $wpdb->insert( self::table( 'history' ), wp_parse_args( $data, $defaults ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom history table.
 
-		return false === $result ? false : (int) $wpdb->insert_id;
+		if ( false === $result ) {
+			return false;
+		}
+		$id = (int) $wpdb->insert_id;
+		wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		return $id;
 	}
 
 	/**
@@ -311,8 +365,18 @@ class Occidg_Database {
 	public function get_history( $history_id ) {
 		global $wpdb;
 
-		$sql = $wpdb->prepare( 'SELECT * FROM ' . self::table( 'history' ) . ' WHERE id = %d', absint( $history_id ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		$row = $wpdb->get_row( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$id  = absint( $history_id );
+		$key = self::cache_key( __FUNCTION__, array( $id ) );
+		$row = wp_cache_get( $key, self::CACHE_GROUP );
+		if ( false === $row ) {
+			$row = $wpdb->get_row( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom history table.
+				$wpdb->prepare( "SELECT * FROM {$wpdb->prefix}occ_idg_history WHERE id = %d", $id ),
+				ARRAY_A
+			);
+			if ( is_array( $row ) ) {
+				wp_cache_set( $key, $row, self::CACHE_GROUP, self::CACHE_TTL );
+			}
+		}
 
 		return is_array( $row ) ? $row : false;
 	}
@@ -326,7 +390,7 @@ class Occidg_Database {
 	public function get_history_rows( $args = array() ) {
 		global $wpdb;
 
-		$args   = wp_parse_args(
+		$args = wp_parse_args(
 			$args,
 			array(
 				'attachment_id' => 0,
@@ -334,21 +398,29 @@ class Occidg_Database {
 				'limit'         => 200,
 			)
 		);
-		$where  = array( '1=1' );
-		$params = array();
-		if ( $args['attachment_id'] ) {
-			$where[]  = 'attachment_id = %d';
-			$params[] = absint( $args['attachment_id'] );
+		$key  = self::cache_key( __FUNCTION__, $args );
+		$rows = wp_cache_get( $key, self::CACHE_GROUP );
+		if ( false === $rows ) {
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom history table.
+				$wpdb->prepare(
+					"SELECT * FROM {$wpdb->prefix}occ_idg_history
+					WHERE (%d = 0 OR attachment_id = %d)
+					AND (%d = 0 OR batch_id = %d)
+					ORDER BY created_at DESC, id DESC LIMIT %d",
+					(int) ! empty( $args['attachment_id'] ),
+					absint( $args['attachment_id'] ),
+					(int) ! empty( $args['batch_id'] ),
+					absint( $args['batch_id'] ),
+					min( 1000, max( 1, absint( $args['limit'] ) ) )
+				),
+				ARRAY_A
+			);
+			if ( ! $wpdb->last_error ) {
+				wp_cache_set( $key, $rows, self::CACHE_GROUP, self::CACHE_TTL );
+			}
 		}
-		if ( $args['batch_id'] ) {
-			$where[]  = 'batch_id = %d';
-			$params[] = absint( $args['batch_id'] );
-		}
-		$params[] = min( 1000, max( 1, absint( $args['limit'] ) ) );
-		$query    = 'SELECT * FROM ' . self::table( 'history' ) . ' WHERE ' . implode( ' AND ', $where ) . ' ORDER BY created_at DESC, id DESC LIMIT %d';
-		$sql      = $wpdb->prepare( $query, ...$params ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
 
-		return (array) $wpdb->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		return (array) $rows;
 	}
 
 	/** Delete history older than the explicitly configured retention period. */
@@ -358,9 +430,14 @@ class Occidg_Database {
 		if ( 0 === $days ) {
 			return 0;
 		}
-		$cutoff = gmdate( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
-		$sql    = $wpdb->prepare( 'DELETE FROM ' . self::table( 'history' ) . ' WHERE created_at < %s', $cutoff ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		return (int) $wpdb->query( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$cutoff  = gmdate( 'Y-m-d H:i:s', time() - ( $days * DAY_IN_SECONDS ) );
+		$deleted = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Retention applies to the custom history table.
+			$wpdb->prepare( "DELETE FROM {$wpdb->prefix}occ_idg_history WHERE created_at < %s", $cutoff )
+		);
+		if ( $deleted ) {
+			wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		}
+		return (int) $deleted;
 	}
 
 	/**
@@ -419,15 +496,18 @@ class Occidg_Database {
 		$row['requested_fields'] = $data['requested_fields'];
 		$row['total_items']      = count( $attachment_ids );
 
-		$wpdb->query( 'START TRANSACTION' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-		if ( false === $wpdb->insert( self::table( 'batches' ), $row ) ) {
+		// Batch and item rows must be committed together before invalidating cached reads.
+		if ( false === $wpdb->query( 'START TRANSACTION' ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Begin atomic batch insert.
+			return false;
+		}
+		if ( false === $wpdb->insert( self::table( 'batches' ), $row ) ) { // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom batch table.
 			$wpdb->query( 'ROLLBACK' ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 			return false;
 		}
 
 		$batch_id = (int) $wpdb->insert_id;
 		foreach ( $attachment_ids as $attachment_id ) {
-			$result = $wpdb->insert(
+			$result = $wpdb->insert( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom batch items.
 				self::table( 'batch_items' ),
 				array(
 					'batch_id'         => $batch_id,
@@ -447,6 +527,7 @@ class Occidg_Database {
 			return false;
 		}
 
+		wp_cache_delete( 'last_changed', self::CACHE_GROUP );
 		return $batch_id;
 	}
 
@@ -461,7 +542,15 @@ class Occidg_Database {
 		global $wpdb;
 		$allowed = array( 'job_key', 'status', 'completed_items', 'failed_items', 'skipped_items', 'actual_requests', 'actual_cost', 'started_at', 'completed_at' );
 		$row     = array_intersect_key( (array) $updates, array_flip( $allowed ) );
-		return ! empty( $row ) && false !== $wpdb->update( self::table( 'batches' ), $row, array( 'id' => absint( $batch_id ) ) );
+		if ( empty( $row ) ) {
+			return false;
+		}
+
+		$result = $wpdb->update( self::table( 'batches' ), $row, array( 'id' => absint( $batch_id ) ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom batches table.
+		if ( $result ) {
+			wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		}
+		return false !== $result;
 	}
 
 	/**
@@ -476,7 +565,11 @@ class Occidg_Database {
 		global $wpdb;
 		$allowed = array( 'status', 'attempts', 'error_code', 'error_message', 'next_attempt_at', 'started_at', 'completed_at' );
 		$row     = array_intersect_key( (array) $updates, array_flip( $allowed ) );
-		return ! empty( $row ) && false !== $wpdb->update(
+		if ( empty( $row ) ) {
+			return false;
+		}
+
+		$result = $wpdb->update( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom batch items table.
 			self::table( 'batch_items' ),
 			$row,
 			array(
@@ -484,6 +577,10 @@ class Occidg_Database {
 				'attachment_id' => absint( $attachment_id ),
 			)
 		);
+		if ( $result ) {
+			wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		}
+		return false !== $result;
 	}
 
 	/**
@@ -495,14 +592,20 @@ class Occidg_Database {
 	 */
 	public function start_batch_item( $batch_id, $attachment_id ) {
 		global $wpdb;
-		$table = self::table( 'batch_items' );
-		$sql   = $wpdb->prepare(
-			"UPDATE $table SET status='processing', attempts=attempts+1, started_at=%s WHERE batch_id=%d AND attachment_id=%d", // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-			current_time( 'mysql', true ),
-			absint( $batch_id ),
-			absint( $attachment_id )
+		$result = $wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Increment the attempt count atomically.
+			$wpdb->prepare(
+				"UPDATE {$wpdb->prefix}occ_idg_batch_items
+				SET status = 'processing', attempts = attempts + 1, started_at = %s
+				WHERE batch_id = %d AND attachment_id = %d",
+				current_time( 'mysql', true ),
+				absint( $batch_id ),
+				absint( $attachment_id )
+			)
 		);
-		return false !== $wpdb->query( $sql ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		if ( $result ) {
+			wp_cache_delete( 'last_changed', self::CACHE_GROUP );
+		}
+		return false !== $result;
 	}
 
 	/**
@@ -517,9 +620,13 @@ class Occidg_Database {
 		if ( ! $batch_id ) {
 			return false;
 		}
-		$table  = self::table( 'batch_items' );
-		$sql    = $wpdb->prepare( "SELECT status, COUNT(*) AS item_count FROM $table WHERE batch_id=%d GROUP BY status", $batch_id ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		$rows   = (array) $wpdb->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching -- Persist counters from the current worker state.
+			$wpdb->prepare( "SELECT status, COUNT(*) AS item_count FROM {$wpdb->prefix}occ_idg_batch_items WHERE batch_id = %d GROUP BY status", $batch_id ),
+			ARRAY_A
+		);
+		if ( $wpdb->last_error ) {
+			return false;
+		}
 		$counts = array(
 			'completed'  => 0,
 			'failed'     => 0,
@@ -555,8 +662,19 @@ class Occidg_Database {
 	 */
 	public function get_batches( $limit = 100 ) {
 		global $wpdb;
-		$sql = $wpdb->prepare( 'SELECT * FROM ' . self::table( 'batches' ) . ' ORDER BY created_at DESC, id DESC LIMIT %d', min( 500, max( 1, absint( $limit ) ) ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
-		return (array) $wpdb->get_results( $sql, ARRAY_A ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared
+		$limit = min( 500, max( 1, absint( $limit ) ) );
+		$key   = self::cache_key( __FUNCTION__, array( $limit ) );
+		$rows  = wp_cache_get( $key, self::CACHE_GROUP );
+		if ( false === $rows ) {
+			$rows = $wpdb->get_results( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Custom batch table.
+				$wpdb->prepare( "SELECT * FROM {$wpdb->prefix}occ_idg_batches ORDER BY created_at DESC, id DESC LIMIT %d", $limit ),
+				ARRAY_A
+			);
+			if ( ! $wpdb->last_error ) {
+				wp_cache_set( $key, $rows, self::CACHE_GROUP, self::CACHE_TTL );
+			}
+		}
+		return (array) $rows;
 	}
 
 	/** Drop all custom tables. Only called after explicit uninstall opt-in. */
@@ -565,10 +683,10 @@ class Occidg_Database {
 		if ( ! isset( $wpdb ) ) {
 			return;
 		}
-		foreach ( array( 'batch_items', 'suggestions', 'history', 'batches' ) as $table ) {
-			$name = self::table( $table );
-			$wpdb->query( "DROP TABLE IF EXISTS `$name`" ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange,WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-		}
+		$wpdb->query( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Explicit uninstall of the four plugin tables.
+			"DROP TABLE IF EXISTS {$wpdb->prefix}occ_idg_batch_items, {$wpdb->prefix}occ_idg_suggestions, {$wpdb->prefix}occ_idg_history, {$wpdb->prefix}occ_idg_batches" // phpcs:ignore WordPress.DB.DirectDatabaseQuery.SchemaChange -- The administrator opted into data removal.
+		);
+		wp_cache_delete( 'last_changed', self::CACHE_GROUP );
 		delete_option( self::SCHEMA_OPTION );
 	}
 }

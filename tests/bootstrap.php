@@ -560,6 +560,39 @@ if ( ! function_exists( 'delete_option' ) ) {
 	}
 }
 
+if ( ! function_exists( 'wp_cache_get_last_changed' ) ) {
+	/**
+	 * Give the test cache group a stable version until invalidation.
+	 *
+	 * @param string $group Cache group.
+	 * @return string
+	 */
+	function wp_cache_get_last_changed( $group ) {
+		if ( ! isset( $GLOBALS['occidg_test_cache'][ $group ]['last_changed'] ) ) {
+			$GLOBALS['occidg_test_cache'][ $group ]['last_changed'] = wp_generate_uuid4();
+		}
+		return $GLOBALS['occidg_test_cache'][ $group ]['last_changed'];
+	}
+}
+
+if ( ! function_exists( 'wp_cache_delete' ) ) {
+	/**
+	 * Remove an item from the test object cache.
+	 *
+	 * @param string $key   Cache key.
+	 * @param string $group Cache group.
+	 * @return bool
+	 */
+	function wp_cache_delete( $key, $group = '' ) {
+		if ( ! isset( $GLOBALS['occidg_test_cache'][ $group ][ $key ] ) ) {
+			return false;
+		}
+
+		unset( $GLOBALS['occidg_test_cache'][ $group ][ $key ] );
+		return true;
+	}
+}
+
 if ( ! function_exists( 'wp_parse_args' ) ) {
 	/**
 	 * Test double for wp_parse_args().
